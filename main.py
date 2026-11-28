@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""V2Ray-Subscription-Manager (阶段 1：聚合 + 去重 + 统一订阅)
+"""V2Ray-Subscription-Manager
 
 用法：
-  python3 main.py init
-  python3 main.py update
+  python3 main.py init            # 初始化/迁移数据库
+  python3 main.py update          # 拉取全部源 → 解析 → 去重 → 写库 → 输出订阅
+  python3 main.py detect          # 增量检测（sing-box 真连 + 出口 IP 识别）→ 过滤订阅
+  python3 main.py export-filtered # 仅重新生成过滤订阅
   python3 main.py serve [--port 8765]
   python3 main.py stats
 """
@@ -62,10 +64,21 @@ def cmd_update(args):
     with closing(db.connect()) as conn:
         old = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
         db.upsert_nodes(conn, unique, now)
+        # GC：本轮所有源都没再出现、且非活节点的指纹清理
+        #（解析/引擎升级导致指纹变化时，旧指纹自动淘汰；活节点永不清理）
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS cur_fps(fingerprint TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM cur_fps")
+        conn.executemany("INSERT OR IGNORE INTO cur_fps VALUES (?)",
+                         [(n["fingerprint"],) for n in unique])
+        cur = conn.execute(
+            "DELETE FROM nodes WHERE fingerprint NOT IN (SELECT fingerprint FROM cur_fps) "
+            "AND fingerprint NOT IN (SELECT fingerprint FROM node_status WHERE available=1)")
+        conn.commit()
+        gc = cur.rowcount
 
     merged, plain = exporter.export(unique)
     contrib = dedup.source_contribution(unique)
-    log(f"合计: 原始 {len(nodes)} 个节点 -> 去重后 {len(unique)} 个；DB 原 {old} -> 新 {len(unique)}")
+    log(f"合计: 原始 {len(nodes)} 个节点 -> 去重后 {len(unique)} 个；DB 原 {old} -> 新 {len(unique)}（GC 清理 {gc}）")
     log("每源唯一贡献: " + ", ".join(f"{k}={v}" for k, v in contrib.items()))
     log(f"输出: {merged} ({merged.stat().st_size} bytes) / {plain}")
     if skipped:
@@ -73,11 +86,12 @@ def cmd_update(args):
 
 
 def cmd_detect(args):
-    tester.run_detect(
-        limit=args.limit, workers=args.workers, force=args.force, log=log,
-        status_ttl=args.status_ttl, geo_ttl=args.geo_ttl, resume=args.resume,
-        tcp_workers=args.tcp_workers, tcp_timeout=args.tcp_timeout,
-    )
+    cfg = load_config()
+    detect_cfg = cfg.get("settings", {}).get("detect", {})
+    tester.run_detect(limit=args.limit, workers=args.workers, full=args.full,
+                      resume=args.resume, log=log,
+                      tcp_workers=args.tcp_workers, tcp_timeout=args.tcp_timeout,
+                      cfg=detect_cfg)
     path, stats = filtered.export_filtered()
     log(f"过滤订阅: {path} ({path.stat().st_size} bytes)")
     log("过滤统计: " + json.dumps(stats, ensure_ascii=False))
@@ -94,10 +108,16 @@ def cmd_serve(args):
 
 
 def cmd_stats(args):
-    with sqlite3.connect(str(db.DEFAULT_DB)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.connect()) as conn:
         log("协议分布: " + json.dumps(db.stats(conn), ensure_ascii=False))
         log("节点总数: " + str(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]))
+        try:
+            row = conn.execute("""SELECT
+                SUM(available=1) alive, SUM(available=0) dead,
+                SUM(available IS NULL) pending FROM node_status""").fetchone()
+            log(f"检测状态: 活 {row['alive']} / 死 {row['dead']} / 待检 {row['pending']}")
+        except sqlite3.OperationalError:
+            log("检测状态: 暂无检测记录")
 
 
 def main():
@@ -106,14 +126,12 @@ def main():
     sub.add_parser("init")
     sub.add_parser("update")
     p = sub.add_parser("detect")
-    p.add_argument("--limit", type=int, default=None, help="只检测前 N 个节点（试跑用）")
-    p.add_argument("--workers", type=int, default=8)
-    p.add_argument("--force", action="store_true", help="忽略缓存，强制重测")
-    p.add_argument("--status-ttl", type=int, default=tester.DEFAULT_STATUS_TTL)
-    p.add_argument("--geo-ttl", type=int, default=tester.DEFAULT_GEO_TTL)
-    p.add_argument("--resume", action="store_true", help="断点续跑：跳过所有已检测节点")
-    p.add_argument("--tcp-workers", type=int, default=64, help="TCP 预筛并发数")
+    p.add_argument("--limit", type=int, default=None, help="只检测前 N 个待检节点（试跑用）")
+    p.add_argument("--workers", type=int, default=32, help="深检（sing-box）并发数")
+    p.add_argument("--tcp-workers", type=int, default=128, help="TCP 预筛并发数")
     p.add_argument("--tcp-timeout", type=float, default=1.5, help="TCP 预筛超时秒数")
+    p.add_argument("--full", action="store_true", help="忽略全部缓存 TTL，全量重测")
+    p.add_argument("--resume", action="store_true", help="断点续跑：凡有检测记录的一律跳过")
     sub.add_parser("export-filtered")
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=8765)

@@ -1,9 +1,9 @@
 """SQLite 持久化层（仅标准库 sqlite3，无 ORM）。
 
-三张表：
-  nodes       节点规范化信息 + 指纹（阶段 1 使用）
-  node_status 可用性/延迟/失败次数缓存（阶段 2 使用）
-  node_geo    真实出口 IP / 国家识别缓存（阶段 2 使用）
+表结构 v2（检测引擎切换到 sing-box 后）：
+  nodes       节点规范化信息 + 指纹（阶段 1 使用，不变）
+  node_status 可用性/延迟/失败次数/出口 IP（detect 写入）
+  exit_geo    出口 IP → 国家识别结果，按 exit_ip 键控、跨节点共享（7 天 TTL）
 """
 import json
 import sqlite3
@@ -38,19 +38,19 @@ CREATE TABLE IF NOT EXISTS node_status (
     fail_count    INTEGER NOT NULL DEFAULT 0,
     last_check_ts INTEGER,
     last_ok_ts    INTEGER,
+    exit_ip       TEXT,
     note          TEXT
 );
 
-CREATE TABLE IF NOT EXISTS node_geo (
-    fingerprint    TEXT PRIMARY KEY,
-    exit_ip        TEXT,
-    country        TEXT,
-    city           TEXT,
-    confidence     TEXT,
-    raw_responses  TEXT,
-    checked_ts     INTEGER,
-    original_label TEXT
+CREATE TABLE IF NOT EXISTS exit_geo (
+    exit_ip       TEXT PRIMARY KEY,
+    country       TEXT,
+    city          TEXT,
+    confidence    TEXT,
+    raw_responses TEXT,
+    checked_ts    INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_status_exit ON node_status(exit_ip);
 """
 
 
@@ -64,6 +64,12 @@ def connect(db_path=DEFAULT_DB):
 
 def init_db(db_path=DEFAULT_DB):
     with closing(connect(db_path)) as conn:
+        # 一次性迁移：v1（Xray 引擎时代）的 node_status / node_geo 判定作废——
+        # 旧判定受传输层 bug 与引擎差异污染，切换 sing-box 后全量重测
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(node_status)")}
+        if cols and "exit_ip" not in cols:
+            conn.execute("DROP TABLE IF EXISTS node_status")
+            conn.execute("DROP TABLE IF EXISTS node_geo")
         conn.executescript(SCHEMA)
         conn.commit()
 

@@ -4,7 +4,15 @@
     "use_env_proxy": false,
     "fetch_timeout_seconds": 35,
     "concurrency": 8,
-    "min_uri_per_source": 1
+    "min_uri_per_source": 1,
+    "detect": {
+      "alive_ttl": 1800,
+      "tcp_fail_ttl": 86400,
+      "deep_fail_ttl": 14400,
+      "unsupported_ttl": 86400,
+      "geo_ttl": 604800,
+      "fail_limit": 3
+    }
   },
   "sources": [
     {"name": "01get_subscribe", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/ermaozi/get_subscribe/refs/heads/main/subscribe/v2ray.txt"},

@@ -3,6 +3,8 @@
 设计原则：
   1. 输出订阅保留**原始 URI**（不重写参数，避免丢失 Reality/WS/gRPC 等字段）；
   2. 指纹只用「真正影响连接」的标准化字段，不能只用 IP+端口；
+     同义参数先归一化（tcp/raw、security 空值与 none、aid 类型、tls 布尔等），
+     否则同一节点会因写法差异被拆成多个指纹；
   3. 无法识别的行跳过并计数，不丢弃已识别节点。
 """
 import base64
@@ -21,10 +23,12 @@ def _b64text(s):
     if not s:
         return ""
     pad = "=" * (-len(s) % 4)
-    try:
-        return base64.b64decode(s + pad, validate=False).decode("utf-8", "replace")
-    except Exception:
-        return ""
+    for dec in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            return dec(s + pad).decode("utf-8", "replace")
+        except Exception:
+            pass
+    return ""
 
 
 def _split_auth(netloc):
@@ -49,6 +53,12 @@ def _port(value):
         return n if 0 < n < 65536 else None
     except (TypeError, ValueError):
         return None
+
+
+def _norm_transport(v):
+    """tcp / raw / 空 都是同一件事。"""
+    t = str(v or "").strip().lower()
+    return "tcp" if t in ("", "raw", "tcp", "none") else t
 
 
 def _identity(protocol, server, port, credential=None, **extra):
@@ -78,13 +88,19 @@ def parse_uri(uri, source):
             if not isinstance(obj, dict) or not obj.get("add"):
                 return None
             name = str(obj.get("ps") or "")
+            try:
+                aid = int(obj.get("aid", 0) or 0)      # aid 有 int/str 两种写法
+            except (TypeError, ValueError):
+                aid = 0
+            tls = str(obj.get("tls", "") or "").strip().lower()
+            tls = "tls" if tls in ("tls", "true", "1") else ""
             fp, ident = _identity(
                 "vmess", str(obj.get("add", "")).lower(), _port(obj.get("port")),
                 str(obj.get("id", "")),
-                aid=obj.get("aid", 0), security=obj.get("scy", "auto"),
-                network=obj.get("net", "tcp"), host=obj.get("host", ""),
-                path=obj.get("path", ""), tls=obj.get("tls", ""),
-                sni=obj.get("sni", ""), type=obj.get("type", ""),
+                aid=aid, security=str(obj.get("scy") or "auto").lower(),
+                transport=_norm_transport(obj.get("net", "tcp")), host=obj.get("host", ""),
+                path=obj.get("path", ""), tls=tls,
+                sni=obj.get("sni", ""), header_type=obj.get("type", ""),
                 fp=obj.get("fp", ""),
             )
 
@@ -93,9 +109,13 @@ def parse_uri(uri, source):
             if "#" in payload:
                 payload, frag = payload.split("#", 1)
                 name = urllib.parse.unquote(frag)
+            if "plugin=" in payload:
+                return None        # v2ray-plugin / simple-obfs 暂不支持，避免按裸 ss 误测
             if "@" in payload:
                 userinfo, rest = payload.rsplit("@", 1)
                 method_pass = _b64text(userinfo)
+                if ":" not in method_pass:
+                    method_pass = urllib.parse.unquote(userinfo)   # SIP002 明文 method:password
             else:
                 decoded = _b64text(payload)
                 if "@" not in decoded:
@@ -103,10 +123,9 @@ def parse_uri(uri, source):
                 userinfo, rest = decoded.rsplit("@", 1)
                 method_pass = userinfo
             host, port = _split_auth(rest)[1:]
-            if ":" in method_pass:
-                method, password = method_pass.split(":", 1)
-            else:
-                method, password = method_pass, ""
+            if ":" not in method_pass:
+                return None
+            method, password = method_pass.split(":", 1)
             fp, ident = _identity("ss", host, _port(port), password, method=method)
 
         elif scheme == "ssr":
@@ -118,13 +137,14 @@ def parse_uri(uri, source):
             parts = main.split(":")
             if len(parts) < 6:
                 return None
-            host, port, protocol, method, obfs, pwd_b64 = parts[:6]
+            host, port, proto, method, obfs, pwd_b64 = parts[:6]
             password = _b64text(pwd_b64)
             for kv in param.split("&"):
                 if kv.startswith("remarks="):
                     name = _b64text(kv[len("remarks="):])
+            # 注意：不能用 protocol= 关键字（与 _identity 第一个位置参数同名，会 TypeError）
             fp, ident = _identity("ssr", host.lower(), _port(port), password,
-                                  protocol=protocol, method=method, obfs=obfs)
+                                  ssr_proto=proto, method=method, obfs=obfs)
 
         else:  # vless / trojan / hysteria / hy2 / tuic / anytls / snell
             sp = urllib.parse.urlsplit(line)
@@ -132,13 +152,20 @@ def parse_uri(uri, source):
             q = dict(urllib.parse.parse_qsl(sp.query, keep_blank_values=True))
             name = urllib.parse.unquote(sp.fragment)
             cred = urllib.parse.unquote(userinfo)
+            # 标准分享链接的传输层在 type=，少数旧链接用 network=
+            transport = _norm_transport(q.get("type") or q.get("network") or "tcp")
+            security = (q.get("security") or "").lower()
+            if scheme == "trojan" and security in ("", "tls"):
+                security = "tls"                      # trojan 恒为 TLS
+            if scheme == "vless" and security == "":
+                security = "none"
             fp, ident = _identity(
                 scheme, host, _port(port), cred,
-                flow=q.get("flow", ""), security=q.get("security", ""),
-                sni=q.get("sni", ""), network=q.get("network", ""),
-                host=q.get("host", ""), path=q.get("path", ""),
-                serviceName=q.get("serviceName", ""), type=q.get("type", ""),
-                alpn=q.get("alpn", ""),
+                transport=transport, security=security,
+                sni=q.get("sni", ""), host=q.get("host", ""),
+                path=q.get("path", ""), serviceName=q.get("serviceName", ""),
+                flow=q.get("flow", ""), alpn=q.get("alpn", ""),
+                header_type=q.get("headerType", ""), fp=q.get("fp", ""),
             )
 
         if not ident["server"] or ident["port"] is None:

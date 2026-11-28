@@ -1,119 +1,167 @@
-"""阶段 2：三级检测 + 出口 IP 交叉验证 + SQLite 增量缓存 + 国家重命名。"""
+"""检测 v2：sing-box 真连 → 出口 IP 双确认 → geo 交叉验证（本地直查 + 隧道内 CF）→ 三层 TTL 增量。
+
+增量语义（config/sources.json 的 settings.detect 可配）：
+  活节点        alive_ttl       30 分钟   复测可用性
+  TCP 失败      tcp_fail_ttl    24 小时   端口都不通的死节点不反复重试
+  深检失败      deep_fail_ttl   4 小时    代理能启动但无外网/握手失败（可能是临时波动）
+  不可转换      unsupported_ttl 24 小时   协议/参数暂不支持，引擎升级后自动补测
+  出口国家      geo_ttl         7 天      exit_geo 按 exit_ip 键控，跨节点共享
+连续失败 fail_limit(3) 次的节点视为稳定死节点，按 24 小时节奏复测；成功即清零。
+
+出口 IP 判定：隧道内先查 Cloudflare trace（ip+loc），再用 ipify 复核 IP；
+两者一致才锁定出口 IP。国家投票 = CF loc（隧道内看到）+ 本地直查的
+ipwho.is / ip-api.com / ip.ip.sb（对同一出口 IP），≥2 票一致记 high。
+"""
 import concurrent.futures
 import json
 import socket
 import sqlite3
+import threading
 import time
-from datetime import datetime
-from pathlib import Path
+import urllib.request
 
-from . import db, proxy_runner
+from . import db, singbox_runner as runner
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_STATUS_TTL = 600      # 可用性 10 分钟
-DEFAULT_GEO_TTL = 86400       # 地理位置 24 小时
-FAIL_LIMIT = 3                # 连续失败 3 次排除
+DETECT_DEFAULTS = {
+    "alive_ttl": 1800,        # 30 分钟
+    "tcp_fail_ttl": 86400,    # 24 小时
+    "deep_fail_ttl": 14400,   # 4 小时
+    "unsupported_ttl": 86400, # 24 小时
+    "geo_ttl": 604800,        # 7 天
+    "fail_limit": 3,
+}
 
-GEO_SERVICES = [
-    ("cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
-    ("ip_sb", "https://api.ip.sb/geoip"),
-    ("ipwho", "https://ipwho.is/"),
-]
-
-
-def _parse_geo(name, text):
-    try:
-        if name == "cloudflare":
-            d = dict(
-                line.split("=", 1) for line in text.splitlines() if "=" in line
-            )
-            return {"ip": d.get("ip", ""), "country": d.get("loc", ""), "city": d.get("colo", "")}
-        obj = json.loads(text)
-        if name == "ip_sb":
-            return {"ip": obj.get("ip", ""), "country": obj.get("country_code", ""),
-                    "city": obj.get("city", "")}
-        if name == "ipwho":
-            return {"ip": obj.get("ip", ""), "country": obj.get("country_code", ""),
-                    "city": obj.get("city", "")}
-    except Exception:
-        pass
-    return None
+CF_TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
+IPIFY = "https://api64.ipify.org"
+UA = "Mozilla/5.0 (X11; Linux x86_64) v2ray-aggregator/0.2"
 
 
-def geo_check(port, timeout=7):
-    """三个服务交叉验证：先核对出口 IP 一致，再核对国家。"""
-    results, latencies = [], []
+# ---------------------------------------------------------------- 出口 IP 探测
 
-    def _query(name, url):
-        ok, body, elapsed = proxy_runner.curl_through(port, url, timeout)
-        if not ok:
-            return None
-        parsed = _parse_geo(name, body)
-        if parsed and parsed["ip"]:
-            return (parsed, elapsed)
-        return None
+def _parse_cf(body):
+    d = {}
+    for ln in body.splitlines():
+        if "=" in ln:
+            k, _, v = ln.partition("=")
+            d[k.strip()] = v.strip()
+    return d
 
+
+def probe_exit(port, timeout=7):
+    """隧道内确认真实出口 IP。返回 dict(kind, [exit_ip, cf_loc], latency_ms)。
+
+    kind: ok / ip_conflict（双源 IP 不一致，重试后仍不一致）/ all_failed
+    """
+    t0 = time.time()
+    ok1, body1, _ = runner.curl_through(port, CF_TRACE, timeout)
+    cf = _parse_cf(body1) if ok1 and body1 else {}
+    ok2, body2, _ = runner.curl_through(port, IPIFY, timeout)
+    ipify = body2.strip() if ok2 else ""
+    latency = int((time.time() - t0) * 1000)
+
+    if not cf.get("ip") and not ipify:
+        return {"kind": "all_failed", "latency_ms": latency}
+
+    if cf.get("ip") and ipify and cf["ip"] != ipify:
+        # 出口不一致：可能命中了负载均衡出口，重试一次
+        time.sleep(0.5)
+        ok1b, body1b, _ = runner.curl_through(port, CF_TRACE, timeout)
+        ok2b, body2b, _ = runner.curl_through(port, IPIFY, timeout)
+        cfb = _parse_cf(body1b) if ok1b and body1b else {}
+        ipifyb = body2b.strip() if ok2b else ""
+        if cfb.get("ip") and ipifyb and cfb["ip"] != ipifyb:
+            return {"kind": "ip_conflict", "latency_ms": latency}
+        if cfb.get("ip"):
+            cf = cfb
+        if ipifyb:
+            ipify = ipifyb
+
+    exit_ip = cf.get("ip") or ipify
+    if not exit_ip:
+        return {"kind": "all_failed", "latency_ms": latency}
+    return {"kind": "ok", "exit_ip": exit_ip, "cf_loc": cf.get("loc", ""),
+            "latency_ms": latency}
+
+
+# ---------------------------------------------------------------- geo（按 exit_ip 共享）
+
+_geo_lock = threading.Lock()
+_geo_mem = {}          # exit_ip -> dict(votes, city, ts)，进程内去重，避免同出口重复查询
+_last_ipapi_ts = 0.0
+
+
+def _direct_get(url, timeout=6):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _local_geo_votes(ip):
+    """本地直查出口 IP 的国家（不经代理，避开隧道内限速）。返回 (votes, city)。"""
+    global _last_ipapi_ts
+    # ip-api.com 免费档限 45 次/分钟，串行节流
+    with _geo_lock:
+        wait = 1.5 - (time.time() - _last_ipapi_ts)
+        if wait > 0:
+            time.sleep(wait)
+        _last_ipapi_ts = time.time()
+    jobs = [
+        ("ipwho", f"https://ipwho.is/{ip}", lambda d: (d.get("country_code"), d.get("city") or "")),
+        ("ip_api", f"http://ip-api.com/json/{ip}?fields=status,countryCode",
+         lambda d: (d.get("countryCode") if d.get("status") == "success" else None, "")),
+        ("ip_sb", f"https://api.ip.sb/geoip/{ip}", lambda d: (d.get("country_code"), d.get("city") or "")),
+    ]
+    votes, city = [], ""
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(_query, name, url) for name, url in GEO_SERVICES]
-        for fut in futures:
-            got = fut.result()
-            if got:
-                parsed, elapsed = got
-                results.append(parsed)
-                latencies.append(elapsed)
+        futs = {pool.submit(_direct_get, url, 6): (name, pick) for name, url, pick in jobs}
+        for fut, (name, pick) in futs.items():
+            try:
+                d = json.loads(fut.result() or "")
+                cc, c = pick(d)
+                if cc:
+                    votes.append((name, str(cc).upper()))
+                if c and not city:
+                    city = str(c)
+            except Exception:
+                pass
+    return votes, city
 
-    if not results:
-        return {"ok": False, "confidence": "none", "conflict": "all_failed"}
 
-    def decide(items, retry=False):
-        ips = [r["ip"] for r in items]
-        majority_ip = max(set(ips), key=ips.count)
-        if retry and len(set(ips)) > 1 and ips.count(majority_ip) < len(items) - 1:
-            return None  # 出口 IP 分歧严重
-        if len(set(ips)) > 1 and not retry:
-            return "retry"
-        agree = [r for r in items if r["ip"] == majority_ip]
-        countries = [r["country"] for r in agree if r["country"]]
-        country = max(set(countries), key=countries.count) if countries else ""
-        same_country = bool(countries) and len(set(countries)) == 1
-        if len(agree) >= 2 and same_country:
+def _collect_geo(exit_ip, cf_loc):
+    """返回 dict(exit_ip, country, city, confidence, votes)。"""
+    with _geo_lock:
+        hit = _geo_mem.get(exit_ip)
+    if hit and time.time() - hit["ts"] < 600:
+        votes, city = hit["votes"], hit["city"]
+    else:
+        lv, city = _local_geo_votes(exit_ip)
+        votes = ([("cloudflare", cf_loc)] if cf_loc else []) + lv
+        with _geo_lock:
+            _geo_mem[exit_ip] = {"votes": votes, "city": city, "ts": time.time()}
+    ccs = [c for _, c in votes if c]
+    if not ccs:
+        country, conf = "", "low"
+    else:
+        country = max(set(ccs), key=ccs.count)
+        agree = ccs.count(country)
+        if agree >= 2:
             conf = "high"
-        elif len(agree) >= 2:
+        elif len(set(ccs)) > 1:
             conf = "disputed"
         else:
             conf = "low"
-        return {
-            "ok": True, "exit_ip": majority_ip, "country": country,
-            "city": next((r["city"] for r in agree if r["city"]), ""),
-            "confidence": conf, "conflict": "" if same_country else "country_mismatch",
-            "raw": items, "sources_ok": len(items),
-            "latency_ms": min(latencies) if latencies else None,
-        }
-
-    first = decide(results)
-    if first == "retry":
-        time.sleep(0.5)
-        again = []
-        for name, url in GEO_SERVICES:
-            ok, body, _ = proxy_runner.curl_through(port, url, timeout)
-            if ok:
-                parsed = _parse_geo(name, body)
-                if parsed and parsed["ip"]:
-                    again.append(parsed)
-        if not again:
-            return {"ok": False, "confidence": "none", "conflict": "retry_failed"}
-        second = decide(again, retry=True)
-        if second is None or second == "retry":
-            return {"ok": False, "confidence": "none", "conflict": "ip_conflict", "raw": again}
-        return second
-    return first
+    return {"exit_ip": exit_ip, "country": country, "city": city,
+            "confidence": conf, "votes": votes}
 
 
-def tcp_ok(host, port, timeout=2.5):
+# ---------------------------------------------------------------- 检测主流程
+
+def _tcp_ok(host, port, timeout=1.5):
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((host, int(port)), timeout=timeout):
             return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -121,186 +169,195 @@ def load_cache():
     with sqlite3.connect(str(db.DEFAULT_DB)) as conn:
         conn.row_factory = sqlite3.Row
         cache = {}
-        for r in conn.execute("SELECT fingerprint,available,latency_ms,fail_count,last_check_ts FROM node_status"):
+        for r in conn.execute(
+                "SELECT fingerprint, available, latency_ms, fail_count, last_check_ts, exit_ip, note FROM node_status"):
             cache[r["fingerprint"]] = {
                 "available": r["available"], "latency": r["latency_ms"],
-                "fail": r["fail_count"], "status_ts": r["last_check_ts"] or 0,
-                "geo_ts": 0, "exit_ip": "", "country": "", "confidence": "",
+                "fail": r["fail_count"], "ts": r["last_check_ts"] or 0,
+                "exit_ip": r["exit_ip"] or "", "note": r["note"] or "",
             }
-        for r in conn.execute("SELECT fingerprint,exit_ip,country,confidence,checked_ts FROM node_geo"):
-            if r["fingerprint"] in cache:
-                cache[r["fingerprint"]].update({
-                    "exit_ip": r["exit_ip"] or "", "country": r["country"] or "",
-                    "confidence": r["confidence"] or "", "geo_ts": r["checked_ts"] or 0,
-                })
         return cache
 
 
-def detect_one(node, cache, now, status_ttl, geo_ttl, tcp_prechecked=False):
+def _ttl_for(c, cfg):
+    avail = c.get("available")
+    if avail == 1:
+        return cfg["alive_ttl"]
+    if avail == 0:
+        if (c.get("note") or "").startswith("tcp_failed") or (c.get("fail") or 0) >= cfg["fail_limit"]:
+            return cfg["tcp_fail_ttl"]
+        return cfg["deep_fail_ttl"]
+    return cfg["unsupported_ttl"]
+
+
+def _pending(nodes, cache, now, cfg, full, resume):
+    if full:
+        return list(nodes)
+    out = []
+    for n in nodes:
+        c = cache.get(n["fingerprint"])
+        if resume:
+            keep = (c is None or not c.get("ts"))
+        elif c is None or not c.get("ts"):
+            keep = True
+        else:
+            keep = now - c["ts"] >= _ttl_for(c, cfg)
+        if keep:
+            out.append(n)
+    return out
+
+
+def detect_one(node, cache, now, cfg):
     fp = node["fingerprint"]
-    c = cache.get(fp, {"available": None, "latency": None, "fail": 0,
-                       "status_ts": 0, "geo_ts": 0, "exit_ip": "", "country": "", "confidence": ""})
-    status_fresh = now - c["status_ts"] < status_ttl
-    geo_fresh = now - c["geo_ts"] < geo_ttl
+    c = cache.get(fp) or {}
+    result = {"fp": fp, "available": None, "latency": None,
+              "fail": c.get("fail", 0), "ts": now,
+              "exit_ip": c.get("exit_ip", ""), "note": "", "geo": None}
 
-    if status_fresh and geo_fresh:
-        return {"fp": fp, "skipped": True, **c}
-
-    result = {"fp": fp, "skipped": False, "available": 0, "latency": None,
-              "fail": c["fail"], "status_ts": now, "geo_ts": 0,
-              "exit_ip": c["exit_ip"], "country": c["country"],
-              "confidence": c["confidence"], "note": ""}
-
-    if not status_fresh and not tcp_prechecked:
-        if not tcp_ok(node["server"], node["port"]):
-            result["fail"] = c["fail"] + 1
-            result["note"] = "tcp_failed"
-            return result
-
-    outbound, err = proxy_runner.build_outbound(node["uri"])
+    outbound, err = runner.to_outbound(node["uri"])
     if outbound is None:
-        result["available"] = c["available"] if status_fresh else None
+        # 不可检测：保留原状（不判死、不清缓存），note 记录原因
         result["note"] = err or "unsupported"
         return result
 
     try:
-        with proxy_runner.TempProxy(outbound) as proxy:
-            geo = geo_check(proxy.port)
+        with runner.TempProxy(outbound) as px:
+            probe = probe_exit(px.port)
+    except runner.ConfigError as exc:
+        result["note"] = "badcfg:" + str(exc)[:100].replace("\n", " ")
+        return result
     except Exception as exc:
-        result["fail"] = c["fail"] + 1
-        result["note"] = f"proxy_err:{type(exc).__name__}"
+        result["fail"] = c.get("fail", 0) + 1
+        result["note"] = f"start_err:{type(exc).__name__}"
         return result
 
-    if geo.get("ok"):
-        result["available"] = 1
-        result["fail"] = 0
-        result["exit_ip"] = geo.get("exit_ip", "")
-        result["country"] = geo.get("country", "")
-        result["confidence"] = geo.get("confidence", "")
-        result["latency"] = geo.get("latency_ms")
-        result["geo_ts"] = now
-        result["note"] = geo.get("conflict", "")
-        result["raw_geo"] = geo.get("raw", [])
-    else:
-        result["fail"] = c["fail"] + 1
-        result["note"] = "geo:" + geo.get("conflict", "failed")
+    if probe["kind"] == "all_failed":
+        # 代理起来了但隧道内两个探测请求都失败（对端拨号失败/超时/握手失败）→ 判死
+        result["available"] = 0
+        result["fail"] = c.get("fail", 0) + 1
+        result["note"] = "tunnel_failed"
+        return result
+
+    result["available"] = 1
+    result["fail"] = 0
+    result["latency"] = probe["latency_ms"]
+    if probe["kind"] == "ip_conflict":
+        result["note"] = "ip_conflict"      # 活着，但出口 IP 存疑 → 不做 geo、不重命名
+        return result
+    result["exit_ip"] = probe["exit_ip"]
+    result["geo"] = _collect_geo(probe["exit_ip"], probe.get("cf_loc", ""))
     return result
 
 
 def save_results(results, now):
-    with sqlite3.connect(str(db.DEFAULT_DB), timeout=15) as conn:
+    if not results:
+        return
+    with sqlite3.connect(str(db.DEFAULT_DB), timeout=30) as conn:
         conn.executemany(
             """INSERT INTO node_status
-               (fingerprint,available,latency_ms,fail_count,last_check_ts,last_ok_ts,note)
-               VALUES (?,?,?,?,?,?,?)
+               (fingerprint, available, latency_ms, fail_count, last_check_ts, last_ok_ts, exit_ip, note)
+               VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT(fingerprint) DO UPDATE SET
                  available=excluded.available, latency_ms=excluded.latency_ms,
                  fail_count=excluded.fail_count, last_check_ts=excluded.last_check_ts,
                  last_ok_ts=CASE WHEN excluded.available=1 THEN excluded.last_check_ts
                                  ELSE node_status.last_ok_ts END,
-                 note=excluded.note""",
-            [(r["fp"], r.get("available"), r.get("latency"), r["fail"], r["status_ts"],
-              r["status_ts"] if r.get("available") == 1 else None, r.get("note", "")) for r in results],
+                 exit_ip=excluded.exit_ip, note=excluded.note""",
+            [(r["fp"], r.get("available"), r.get("latency"), r.get("fail", 0), r["ts"],
+              r["ts"] if r.get("available") == 1 else None,
+              r.get("exit_ip") or "", r.get("note", "")) for r in results],
         )
-        geo_rows = [(
-            r["fp"], r.get("exit_ip"), r.get("country"), None, r.get("confidence"),
-            json.dumps(r.get("raw_geo", []), ensure_ascii=False), r["geo_ts"], None,
-        ) for r in results if r.get("geo_ts")]
+        geo_rows = [
+            (g["exit_ip"], g.get("country", ""), g.get("city", ""),
+             g.get("confidence", ""), json.dumps(g.get("votes", []), ensure_ascii=False), now)
+            for g in (r.get("geo") for r in results) if g and g.get("exit_ip")
+        ]
         if geo_rows:
             conn.executemany(
-                """INSERT INTO node_geo
-                   (fingerprint,exit_ip,country,city,confidence,raw_responses,checked_ts,original_label)
-                   VALUES (?,?,?,?,?,?,?,?)
-                   ON CONFLICT(fingerprint) DO UPDATE SET
-                     exit_ip=excluded.exit_ip, country=excluded.country,
-                     city=excluded.city, confidence=excluded.confidence,
-                     raw_responses=excluded.raw_responses, checked_ts=excluded.checked_ts""",
+                """INSERT INTO exit_geo (exit_ip, country, city, confidence, raw_responses, checked_ts)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(exit_ip) DO UPDATE SET
+                     country=excluded.country, city=excluded.city,
+                     confidence=excluded.confidence, raw_responses=excluded.raw_responses,
+                     checked_ts=excluded.checked_ts""",
                 geo_rows,
             )
         conn.commit()
 
 
-def run_detect(limit=None, workers=8, force=False, status_ttl=DEFAULT_STATUS_TTL,
-               geo_ttl=DEFAULT_GEO_TTL, log=print, resume=False,
-               tcp_workers=64, tcp_timeout=1.5):
+def _clean_workdir():
+    """清掉 1 小时前的残留临时配置/日志（进程崩溃遗留）。"""
+    try:
+        cutoff = time.time() - 3600
+        for p in runner.WORKDIR.glob("agg-*"):
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+    except OSError:
+        pass
+
+
+def run_detect(limit=None, workers=32, full=False, resume=False, log=print,
+               tcp_workers=128, tcp_timeout=1.5, cfg=None):
+    cfg = {**DETECT_DEFAULTS, **(cfg or {})}
+    _clean_workdir()
     with sqlite3.connect(str(db.DEFAULT_DB)) as conn:
         conn.row_factory = sqlite3.Row
         nodes = [dict(r) for r in conn.execute(
-            "SELECT fingerprint,protocol,server,port,uri,name FROM nodes ORDER BY fingerprint"
-        )]
+            "SELECT fingerprint, protocol, server, port, uri, name FROM nodes ORDER BY fingerprint")]
     if limit:
         nodes = nodes[:limit]
     cache = load_cache()
     now = int(time.time())
-    if force:
-        for c in cache.values():
-            c["status_ts"] = 0
-            c["geo_ts"] = 0
+    pending = _pending(nodes, cache, now, cfg, full, resume)
 
-    if resume:
-        # 断点续跑：凡是有过检测记录的节点一律跳过，不因 TTL 过期而重测
-        pending = [n for n in nodes if not cache.get(n["fingerprint"], {}).get("status_ts")]
-    else:
-        pending = [n for n in nodes if not (
-            now - cache.get(n["fingerprint"], {}).get("status_ts", 0) < status_ttl and
-            now - cache.get(n["fingerprint"], {}).get("geo_ts", 0) < geo_ttl
-        )]
-    log(f"待检测 {len(pending)} / 总 {len(nodes)}；TCP预筛并发 {tcp_workers} / 深度检测并发 {workers}")
+    # 阶段 A：TCP 快筛（UDP 协议跳过——QUIC 服务器 TCP connect 必然失败）
+    tcp_nodes = [n for n in pending if n["protocol"] not in runner.UDP_SCHEMES]
+    udp_nodes = [n for n in pending if n["protocol"] in runner.UDP_SCHEMES]
+    tcp_fail, tcp_pass = [], list(udp_nodes)
 
-    # ---------- 阶段 A：高并发 TCP 快筛（便宜操作用大并发） ----------
     def _tcp(n):
-        return n, tcp_ok(n["server"], n["port"], tcp_timeout)
+        return n, _tcp_ok(n["server"], n["port"], tcp_timeout)
 
-    t0 = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=tcp_workers) as pool:
-        checked = list(pool.map(_tcp, pending))
-    # 不支持的协议不做 TCP 淘汰（保留原名进入输出），其余必须 TCP 通过
-    tcp_fail = [n for n, ok in checked if not ok and n["protocol"] not in proxy_runner.UNSUPPORTED]
-    tcp_pass = [n for n, ok in checked if ok or n["protocol"] in proxy_runner.UNSUPPORTED]
-    log(f"TCP 预筛完成 {round(time.time()-t0,1)}s：通过 {len(tcp_pass)}，失败 {len(tcp_fail)}")
+    if tcp_nodes:
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=tcp_workers) as pool:
+            for n, ok in pool.map(_tcp, tcp_nodes):
+                (tcp_fail if not ok else tcp_pass).append(n)
+        log(f"TCP 预筛完成 {round(time.time()-t0,1)}s：通过 {len(tcp_pass)-len(udp_nodes)}，"
+            f"失败 {len(tcp_fail)}；UDP 协议直通 {len(udp_nodes)}")
 
-    # 立即落库 TCP 失败结果，避免断点丢失
+    # TCP 失败立即落库（断点安全）
     for i in range(0, len(tcp_fail), 100):
         chunk = []
         for n in tcp_fail[i:i + 100]:
-            c = cache.get(n["fingerprint"], {})
-            chunk.append({
-                "fp": n["fingerprint"], "skipped": False, "available": 0, "latency": None,
-                "fail": c.get("fail", 0) + 1, "status_ts": now, "geo_ts": 0,
-                "exit_ip": c.get("exit_ip", ""), "country": c.get("country", ""),
-                "confidence": c.get("confidence", ""), "note": "tcp_failed",
-            })
+            c = cache.get(n["fingerprint"]) or {}
+            chunk.append({"fp": n["fingerprint"], "available": 0, "latency": None,
+                          "fail": c.get("fail", 0) + 1, "ts": now,
+                          "exit_ip": c.get("exit_ip", ""), "note": "tcp_failed"})
         save_results(chunk, now)
 
-    # ---------- 阶段 B：只对通过预筛的节点做昂贵检测 ----------
-    done, skipped = 0, 0
+    # 阶段 B：sing-box 真连 + 出口 IP / geo
+    done = 0
     if tcp_pass:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(detect_one, n, cache, now, status_ttl, geo_ttl, True): n
-                for n in tcp_pass
-            }
+            futures = {pool.submit(detect_one, n, cache, now, cfg): n for n in tcp_pass}
             batch = []
             for fut in concurrent.futures.as_completed(futures):
+                n = futures[fut]
                 try:
                     r = fut.result()
                 except Exception as exc:
-                    n = futures[fut]
-                    r = {"fp": n["fingerprint"], "skipped": False, "available": 0,
-                         "fail": 1, "status_ts": now, "geo_ts": 0,
+                    r = {"fp": n["fingerprint"], "available": None, "fail": 0, "ts": now,
                          "note": f"worker:{type(exc).__name__}"}
-                if r.get("skipped"):
-                    skipped += 1
-                else:
-                    batch.append(r)
-                    done += 1
+                batch.append(r)
+                done += 1
                 if len(batch) >= 25:
                     save_results(batch, now)
                     batch = []
-                if done % 100 == 0 and done:
-                    log(f"深度检测进度 {done}/{len(tcp_pass)}")
+                if done and done % 200 == 0:
+                    log(f"深检进度 {done}/{len(tcp_pass)}")
             if batch:
                 save_results(batch, now)
 
-    log(f"检测完成：TCP失败 {len(tcp_fail)}，深度检测 {done}，跳过(缓存有效) {skipped}")
-    return done, skipped
+    log(f"检测完成：TCP失败 {len(tcp_fail)}，深检 {done}，缓存有效跳过 {len(pending) - len(tcp_pass) - len(tcp_fail)}")
+    return done

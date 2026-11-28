@@ -58,6 +58,13 @@ class Handler(BaseHTTPRequestHandler):
                 data = {"by_protocol": db.stats(conn)}
                 data["total"] = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
                 data["last_seen"] = conn.execute("SELECT MAX(last_seen) FROM nodes").fetchone()[0]
+                try:
+                    row = conn.execute("""SELECT SUM(available=1) a, SUM(available=0) d,
+                                          SUM(available IS NULL) p FROM node_status""").fetchone()
+                    data["detection"] = {"alive": row["a"] or 0, "dead": row["d"] or 0,
+                                         "pending": row["p"] or 0}
+                except sqlite3.OperationalError:
+                    pass
             self._send(200, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                        "application/json; charset=utf-8")
         else:
