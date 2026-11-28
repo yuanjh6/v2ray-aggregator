@@ -53,11 +53,13 @@ def probe_exit(port, timeout=7):
     kind: ok / ip_conflict（双源 IP 不一致，重试后仍不一致）/ all_failed
     """
     t0 = time.time()
-    ok1, body1, _ = runner.curl_through(port, CF_TRACE, timeout)
+    ok1, body1, el1 = runner.curl_through(port, CF_TRACE, timeout)
     cf = _parse_cf(body1) if ok1 and body1 else {}
-    ok2, body2, _ = runner.curl_through(port, IPIFY, timeout)
+    ok2, body2, el2 = runner.curl_through(port, IPIFY, timeout)
     ipify = body2.strip() if ok2 else ""
-    latency = int((time.time() - t0) * 1000)
+    # 延迟 = 成功请求中最小的单次端到端耗时（此前把两次请求耗时相加，数值虚高一倍）
+    ok_els = [el for ok, el in ((ok1, el1), (ok2, el2)) if ok]
+    latency = int(min(ok_els) * 1000) if ok_els else int((time.time() - t0) * 1000)
 
     if not cf.get("ip") and not ipify:
         return {"kind": "all_failed", "latency_ms": latency}

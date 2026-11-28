@@ -101,7 +101,6 @@ def parse_uri(uri, source):
                 transport=_norm_transport(obj.get("net", "tcp")), host=obj.get("host", ""),
                 path=obj.get("path", ""), tls=tls,
                 sni=obj.get("sni", ""), header_type=obj.get("type", ""),
-                fp=obj.get("fp", ""),
             )
 
         elif scheme == "ss":
@@ -159,13 +158,16 @@ def parse_uri(uri, source):
                 security = "tls"                      # trojan 恒为 TLS
             if scheme == "vless" and security == "":
                 security = "none"
+            # pbk/sid 决定 reality 服务器密钥，同端点不同 pbk = 不同节点，必须进指纹；
+            # fp（uTLS 浏览器伪装）是纯客户端参数，不影响指向哪个节点，不进指纹
+            extra = {"pbk": q.get("pbk", ""), "sid": q.get("sid", "")} if security == "reality" else {}
             fp, ident = _identity(
                 scheme, host, _port(port), cred,
                 transport=transport, security=security,
                 sni=q.get("sni", ""), host=q.get("host", ""),
                 path=q.get("path", ""), serviceName=q.get("serviceName", ""),
                 flow=q.get("flow", ""), alpn=q.get("alpn", ""),
-                header_type=q.get("headerType", ""), fp=q.get("fp", ""),
+                header_type=q.get("headerType", ""), **extra,
             )
 
         if not ident["server"] or ident["port"] is None:

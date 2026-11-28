@@ -64,17 +64,35 @@ def cmd_update(args):
     with closing(db.connect()) as conn:
         old = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
         db.upsert_nodes(conn, unique, now)
-        # GC：本轮所有源都没再出现、且非活节点的指纹清理
-        #（解析/引擎升级导致指纹变化时，旧指纹自动淘汰；活节点永不清理）
+        # GC：本轮所有源都没再出现的指纹清理。保护规则：
+        #   - 死节点/不可检测节点：直接清（它们的变体不再被任何源提供）
+        #   - 活节点：仅当其「变体身份」（除 fp/pbk/sid 外所有连接参数一致）仍被
+        #     本轮解析覆盖时才清——即解析/引擎升级产生的新旧指纹对，避免同一节点
+        #     以新旧两个指纹同时出现在订阅里；源已不再提供的活变体保留不删
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS cur_fps(fingerprint TEXT PRIMARY KEY)")
         conn.execute("DELETE FROM cur_fps")
         conn.executemany("INSERT OR IGNORE INTO cur_fps VALUES (?)",
                          [(n["fingerprint"],) for n in unique])
-        cur = conn.execute(
-            "DELETE FROM nodes WHERE fingerprint NOT IN (SELECT fingerprint FROM cur_fps) "
-            "AND fingerprint NOT IN (SELECT fingerprint FROM node_status WHERE available=1)")
+
+        def _ident_key(fields):
+            f = {k: v for k, v in fields.items() if k not in ("fp", "pbk", "sid")}
+            return json.dumps(f, sort_keys=True, ensure_ascii=False)
+
+        cur_ident = {_ident_key(n["fields"]) for n in unique}
+        cand = conn.execute("""
+            SELECT n.fingerprint fp, n.fields_json fj, s.available av
+            FROM nodes n LEFT JOIN node_status s USING(fingerprint)
+            WHERE n.fingerprint NOT IN (SELECT fingerprint FROM cur_fps)""").fetchall()
+        drop = []
+        for r in cand:
+            alive = r["av"] == 1
+            covered = _ident_key(json.loads(r["fj"])) in cur_ident
+            if not alive or covered:
+                drop.append((r["fp"],))
+        conn.executemany("DELETE FROM nodes WHERE fingerprint = ?", drop)
+        conn.execute("DELETE FROM node_status WHERE fingerprint NOT IN (SELECT fingerprint FROM nodes)")
         conn.commit()
-        gc = cur.rowcount
+        gc = len(drop)
 
     merged, plain = exporter.export(unique)
     contrib = dedup.source_contribution(unique)

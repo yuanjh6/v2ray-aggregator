@@ -24,7 +24,7 @@
     {"name": "07free18", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/free18/v2ray/refs/heads/main/v.txt"},
     {"name": "08mfuu", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/mfuu/v2ray/master/sub"},
     {"name": "09v2rayfree", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub"},
-    {"name": "10free18_ghfast", "enabled": true, "url": "https://ghfast.top/https://raw.githubusercontent.com/free18/v2ray/refs/heads/main/v.txt"},
+    {"name": "10free18_ghfast_DISABLED_mirror_of_07", "enabled": false, "url": "https://ghfast.top/https://raw.githubusercontent.com/free18/v2ray/refs/heads/main/v.txt"},
     {"name": "11test_v2ny_DISABLED", "enabled": false, "url": "https://1aruxnx2.nydy.cc/sleep/559b629da3c2107cd7b9b7a171f3670f"},
     {"name": "12Barabama_nodev2ray", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/nodev2ray.txt"},
     {"name": "13roosterkid_openproxylist", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt"},
