@@ -1,0 +1,29 @@
+{
+  "_comment": "订阅源配置。enabled=false 的源不参与聚合。05getNode 上游文件为 0 字节；test_v2ny 域名已失联。",
+  "settings": {
+    "use_env_proxy": false,
+    "fetch_timeout_seconds": 35,
+    "concurrency": 8,
+    "min_uri_per_source": 1
+  },
+  "sources": [
+    {"name": "01get_subscribe", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/ermaozi/get_subscribe/refs/heads/main/subscribe/v2ray.txt"},
+    {"name": "02Free-servers_Pawdroid", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub"},
+    {"name": "03NoMoreWalls", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt"},
+    {"name": "04V2RayAggregator", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/mahdibland/V2RayAggregator/refs/heads/master/sub/sub_merge.txt"},
+    {"name": "05getNode_DISABLED_EMPTY", "enabled": false, "url": "https://ghproxy.net/https://raw.githubusercontent.com/a2470982985/getNode/main/v2ray.txt"},
+    {"name": "06mianfeijiedian", "enabled": true, "timeout": 120, "url": "https://yoyapai.com/mianfeijiedian/20251201-ssr-v2ray-vpnjiedian-yoyapai.com.txt"},
+    {"name": "07free18", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/free18/v2ray/refs/heads/main/v.txt"},
+    {"name": "08mfuu", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/mfuu/v2ray/master/sub"},
+    {"name": "09v2rayfree", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/free-nodes/v2rayfree/main/sub"},
+    {"name": "10free18_ghfast", "enabled": true, "url": "https://ghfast.top/https://raw.githubusercontent.com/free18/v2ray/refs/heads/main/v.txt"},
+    {"name": "11test_v2ny_DISABLED", "enabled": false, "url": "https://1aruxnx2.nydy.cc/sleep/559b629da3c2107cd7b9b7a171f3670f"},
+    {"name": "12Barabama_nodev2ray", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/nodev2ray.txt"},
+    {"name": "13roosterkid_openproxylist", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt"},
+    {"name": "14snakem982_proxypool", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/snakem982/proxypool/main/source/v2ray-2.txt"},
+    {"name": "15ripaojiedian_freenode", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/ripaojiedian/freenode/main/sub"},
+    {"name": "16aiboboxx_v2rayfree", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/sub"},
+    {"name": "17zhuhaiuk_free-nodes", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/zhuhaiuk/free-nodes/main/nodes.txt"},
+    {"name": "18Leon406_SubCrawler", "enabled": true, "url": "https://ghproxy.net/https://raw.githubusercontent.com/Leon406/SubCrawler/main/sub/subs.txt"}
+  ]
+}
