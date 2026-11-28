@@ -1,4 +1,15 @@
-"""按真实出口国家重命名并输出过滤后的订阅。"""
+"""按真实出口国家重命名并输出过滤后的订阅。
+
+命名规则（一眼看出质量）——国家一律来自**实测出口 IP**，绝不采用原始标签
+（标签写台湾实际出口可能在意大利，正是要修正的数据）：
+  🇹🇼 台湾-01·164ms      出口 IP 经 ≥2 个地理库一致确认
+  🇹🇼 台湾?-01·829ms     IP 推断但未双库确认（单库投票 / CF 单次观测，出口存疑）
+  🇹🇼 ⚠台湾-05·1200ms    连续成功 < 3 次（新节点/刚恢复），稳定后 ⚠ 消失
+  🌐 未知-01·900ms       出口国家无法判定
+排序：按国家聚合成组（验证过的排组内前面），组内按延迟升序；
+在 v2rayN 里按「别名」列排序即可得到国家聚合视图。
+过滤订阅只保留活节点（available=1）；不可检测协议/死节点仍在全量订阅里。
+"""
 import base64
 import sqlite3
 from pathlib import Path
@@ -6,69 +17,102 @@ from pathlib import Path
 from . import db, exporter, singbox_runner
 
 ROOT = Path(__file__).resolve().parent.parent
-FAIL_LIMIT = 3
-KEEP_NOTE_PREFIX = ("unsupported", "badcfg")   # 无法转换/配置校验失败：保留原名，不判死
+PROVEN_OK = 3     # 连续成功 ≥3 次去掉 ⚠
+
+CC_CN = {
+    "TW": "台湾", "HK": "香港", "MO": "澳门", "CN": "中国", "JP": "日本", "KR": "韩国",
+    "SG": "新加坡", "MY": "马来西亚", "TH": "泰国", "VN": "越南", "PH": "菲律宾",
+    "ID": "印尼", "IN": "印度", "PK": "巴基斯坦", "BD": "孟加拉", "NP": "尼泊尔",
+    "LK": "斯里兰卡", "MM": "缅甸", "KH": "柬埔寨", "LA": "老挝", "MN": "蒙古", "KZ": "哈萨克斯坦",
+    "AM": "亚美尼亚", "GE": "格鲁吉亚", "IL": "以色列", "SA": "沙特", "AE": "阿联酋", "TR": "土耳其",
+    "US": "美国", "CA": "加拿大", "MX": "墨西哥", "BR": "巴西", "AR": "阿根廷", "CL": "智利",
+    "CO": "哥伦比亚", "PE": "秘鲁", "GB": "英国", "IE": "爱尔兰", "FR": "法国", "ES": "西班牙",
+    "PT": "葡萄牙", "BE": "比利时", "NL": "荷兰", "LU": "卢森堡", "DE": "德国", "CH": "瑞士",
+    "AT": "奥地利", "IT": "意大利", "GR": "希腊", "PL": "波兰", "CZ": "捷克", "HU": "匈牙利",
+    "RO": "罗马尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "SE": "瑞典", "NO": "挪威",
+    "DK": "丹麦", "FI": "芬兰", "IS": "冰岛", "EE": "爱沙尼亚", "LV": "拉脱维亚",
+    "LT": "立陶宛", "UA": "乌克兰", "MD": "摩尔多瓦", "RU": "俄罗斯", "AU": "澳大利亚",
+    "NZ": "新西兰", "ZA": "南非", "EG": "埃及", "NG": "尼日利亚", "KE": "肯尼亚",
+    "SC": "塞舌尔", "GI": "直布罗陀", "PA": "巴拿马", "CR": "哥斯达黎加", "DO": "多米尼加",
+    "PR": "波多黎各", "XX": "未知",
+}
+
+FLAG_BASE = 0x1F1E6
+
+
+def flag_emoji(cc):
+    if cc == "XX" or not (len(cc) == 2 and cc.isalpha()):
+        return "🌐"
+    return (chr(FLAG_BASE + ord(cc[0].upper()) - 65)
+            + chr(FLAG_BASE + ord(cc[1].upper()) - 65))
+
+
+def resolve_country(r):
+    """返回 (国家代码, 是否已验证)。国家只来自实测出口数据，不读原始标签。
+
+    优先级：ip_conflict（出口在轮换，历史 geo 不可信，只能用 CF 单次观测）
+          > geo 双库一致(high) > geo 单库投票(low) > 未知。
+    """
+    country = (r["country"] or "").strip().upper()
+    conf = r["confidence"] or ""
+    if (r["note"] or "") == "ip_conflict":
+        obs = (r["observed_cc"] or "").strip().upper()
+        if len(obs) == 2 and obs.isalpha():
+            return obs, False
+        return "XX", False
+    if conf == "high" and country:
+        return country, True
+    if conf == "low" and country:
+        return country, False
+    return "XX", False      # disputed（多库分歧）/ 无任何投票 → 未知
 
 
 def build_filtered(conn):
-    """返回 (uri列表, 统计dict)。
-
-    规则：
-      无检测记录                    → 保留原名（订阅不突然变空）
-      note=unsupported/badcfg       → 保留原名（协议暂不可检测）
-      available=0 或连续失败≥3      → 排除
-      available=1 且 geo=high       → 按真实国家重命名 XX-01
-      available=1 但 geo 不达标     → 保留原名（不拿低置信度覆盖原标签）
-    """
+    """返回 (uri列表, 统计dict)。过滤订阅只含活节点，全部重命名。"""
     conn.row_factory = sqlite3.Row
     rows = list(conn.execute("""
         SELECT n.fingerprint, n.uri, n.name, n.protocol,
-               s.available, s.fail_count, s.latency_ms, s.note, s.exit_ip,
+               s.available, s.latency_ms, s.note, s.ok_count, s.observed_cc,
                g.country, g.confidence
         FROM nodes n
         LEFT JOIN node_status s ON s.fingerprint = n.fingerprint
         LEFT JOIN exit_geo g ON g.exit_ip = s.exit_ip
     """))
 
-    keep, stats = [], {
-        "total": len(rows), "kept": 0, "excluded_failed": 0,
-        "unsupported_kept": 0, "untested_kept": 0, "alive_original_name": 0,
-    }
+    stats = {"total": len(rows), "alive": 0, "named_verified": 0, "alive_unverified": 0,
+             "excluded_dead": 0, "excluded_unsupported": 0, "excluded_untested": 0,
+             "countries": {}}
+    items = []
     for r in rows:
-        note = r["note"] or ""
-        avail = r["available"]
-        if avail is None:
-            keep.append((r, None))
-            if note.startswith(KEEP_NOTE_PREFIX):
-                stats["unsupported_kept"] += 1
-            else:
-                stats["untested_kept"] += 1
-            continue
-        if avail == 0 or (r["fail_count"] or 0) >= FAIL_LIMIT:
-            stats["excluded_failed"] += 1
-            continue
-        country = (r["country"] or "").strip().upper()
-        if (r["confidence"] or "") != "high":
-            country = None
-        if not country:
-            stats["alive_original_name"] += 1
-        keep.append((r, country or None))
-
-    # 已命名（有国家）的在前，按国家分组、延迟升序；未命中的排在后面
-    keep.sort(key=lambda x: (x[1] or "ZZ",
-                             x[0]["latency_ms"] if x[0]["latency_ms"] is not None else 1e12))
-    counters, uris, countries = {}, [], {}
-    for r, country in keep:
-        if country:
-            counters[country] = counters.get(country, 0) + 1
-            name = f"{country}-{counters[country]:02d}"
-            countries[country] = countries.get(country, 0) + 1
+        if r["available"] == 1:
+            cc, verified = resolve_country(r)
+            items.append((r, cc, verified))
+        elif r["available"] == 0:
+            stats["excluded_dead"] += 1
+        elif (r["note"] or "").startswith(("unsupported", "badcfg")):
+            stats["excluded_unsupported"] += 1
         else:
-            name = r["name"]
-        uris.append(singbox_runner.rename_uri(r["uri"], name))
+            stats["excluded_untested"] += 1
 
-    stats["kept"] = len(uris)
-    stats["countries"] = dict(sorted(countries.items(), key=lambda kv: -kv[1]))
+    # 国家聚合成组：同国验证过的在前，组内按延迟升序
+    items.sort(key=lambda x: (x[1], not x[2],
+                              x[0]["latency_ms"] if x[0]["latency_ms"] is not None else 1e12))
+    counters, uris = {}, []
+    for r, cc, verified in items:
+        key = (cc, verified)
+        counters[key] = counters.get(key, 0) + 1
+        warn = "" if (r["ok_count"] or 0) >= PROVEN_OK else "⚠"
+        q = "" if (verified or cc == "XX") else "?"
+        lat = f"·{int(r['latency_ms'])}ms" if r["latency_ms"] is not None else ""
+        name = f"{flag_emoji(cc)} {warn}{CC_CN.get(cc, cc)}{q}-{counters[key]:02d}{lat}"
+        uris.append(singbox_runner.rename_uri(r["uri"], name))
+        if verified:
+            cn = CC_CN.get(cc, cc)
+            stats["countries"][cn] = stats["countries"].get(cn, 0) + 1
+        stats["named_verified" if verified else "alive_unverified"] += 1
+
+    stats["alive"] = len(uris)
+    stats["countries"] = dict(sorted(stats["countries"].items(), key=lambda kv: -kv[1]))
     return uris, stats
 
 

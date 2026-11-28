@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS node_status (
     last_check_ts INTEGER,
     last_ok_ts    INTEGER,
     exit_ip       TEXT,
-    note          TEXT
+    note          TEXT,
+    ok_count      INTEGER NOT NULL DEFAULT 0,
+    observed_cc   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS exit_geo (
@@ -71,6 +73,13 @@ def init_db(db_path=DEFAULT_DB):
             conn.execute("DROP TABLE IF EXISTS node_status")
             conn.execute("DROP TABLE IF EXISTS node_geo")
         conn.executescript(SCHEMA)
+        # v2.1 增列：连续成功计数（稳定性标记）+ 出口存疑时观测到的国家
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(node_status)")}
+        if "ok_count" not in cols:
+            conn.execute("ALTER TABLE node_status ADD COLUMN ok_count INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE node_status SET ok_count=1 WHERE available=1")
+        if "observed_cc" not in cols:
+            conn.execute("ALTER TABLE node_status ADD COLUMN observed_cc TEXT")
         conn.commit()
 
 

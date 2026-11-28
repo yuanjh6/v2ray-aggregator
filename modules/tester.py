@@ -70,7 +70,8 @@ def probe_exit(port, timeout=7):
         cfb = _parse_cf(body1b) if ok1b and body1b else {}
         ipifyb = body2b.strip() if ok2b else ""
         if cfb.get("ip") and ipifyb and cfb["ip"] != ipifyb:
-            return {"kind": "ip_conflict", "latency_ms": latency}
+            return {"kind": "ip_conflict", "latency_ms": latency,
+                    "cf_loc": (cfb or cf).get("loc", "")}
         if cfb.get("ip"):
             cf = cfb
         if ipifyb:
@@ -212,7 +213,8 @@ def detect_one(node, cache, now, cfg):
     c = cache.get(fp) or {}
     result = {"fp": fp, "available": None, "latency": None,
               "fail": c.get("fail", 0), "ts": now,
-              "exit_ip": c.get("exit_ip", ""), "note": "", "geo": None}
+              "exit_ip": c.get("exit_ip", ""), "observed_cc": "",
+              "note": "", "geo": None}
 
     outbound, err = runner.to_outbound(node["uri"])
     if outbound is None:
@@ -242,7 +244,11 @@ def detect_one(node, cache, now, cfg):
     result["fail"] = 0
     result["latency"] = probe["latency_ms"]
     if probe["kind"] == "ip_conflict":
-        result["note"] = "ip_conflict"      # 活着，但出口 IP 存疑 → 不做 geo、不重命名
+        # 活着，但出口 IP 存疑（疑似按连接轮换出口）→ 不做 geo；
+        # 记录 CF 观测到的国家用于命名（标 ? 保留不确定性）
+        cf_loc = (probe.get("cf_loc") or "").strip().upper()
+        result["observed_cc"] = cf_loc if len(cf_loc) == 2 and cf_loc.isalpha() else ""
+        result["note"] = "ip_conflict"
         return result
     result["exit_ip"] = probe["exit_ip"]
     result["geo"] = _collect_geo(probe["exit_ip"], probe.get("cf_loc", ""))
@@ -255,17 +261,22 @@ def save_results(results, now):
     with sqlite3.connect(str(db.DEFAULT_DB), timeout=30) as conn:
         conn.executemany(
             """INSERT INTO node_status
-               (fingerprint, available, latency_ms, fail_count, last_check_ts, last_ok_ts, exit_ip, note)
-               VALUES (?,?,?,?,?,?,?,?)
+               (fingerprint, available, latency_ms, fail_count, last_check_ts, last_ok_ts,
+                exit_ip, note, ok_count, observed_cc)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(fingerprint) DO UPDATE SET
                  available=excluded.available, latency_ms=excluded.latency_ms,
                  fail_count=excluded.fail_count, last_check_ts=excluded.last_check_ts,
                  last_ok_ts=CASE WHEN excluded.available=1 THEN excluded.last_check_ts
                                  ELSE node_status.last_ok_ts END,
-                 exit_ip=excluded.exit_ip, note=excluded.note""",
+                 exit_ip=excluded.exit_ip, note=excluded.note,
+                 ok_count=CASE WHEN excluded.available=1 THEN node_status.ok_count + 1 ELSE 0 END,
+                 observed_cc=excluded.observed_cc""",
             [(r["fp"], r.get("available"), r.get("latency"), r.get("fail", 0), r["ts"],
               r["ts"] if r.get("available") == 1 else None,
-              r.get("exit_ip") or "", r.get("note", "")) for r in results],
+              r.get("exit_ip") or "", r.get("note", ""),
+              1 if r.get("available") == 1 else 0,
+              r.get("observed_cc") or "") for r in results],
         )
         geo_rows = [
             (g["exit_ip"], g.get("country", ""), g.get("city", ""),

@@ -86,6 +86,7 @@ def cmd_update(args):
 
 
 def cmd_detect(args):
+    db.init_db()
     cfg = load_config()
     detect_cfg = cfg.get("settings", {}).get("detect", {})
     tester.run_detect(limit=args.limit, workers=args.workers, full=args.full,
@@ -98,6 +99,7 @@ def cmd_detect(args):
 
 
 def cmd_export_filtered(args):
+    db.init_db()
     path, stats = filtered.export_filtered()
     log(f"过滤订阅: {path} ({path.stat().st_size} bytes)")
     log("过滤统计: " + json.dumps(stats, ensure_ascii=False))

@@ -11,7 +11,6 @@ from . import db
 ROOT = Path(__file__).resolve().parent.parent
 MERGED = ROOT / "output" / "merged.txt"
 MERGED_FILTERED = ROOT / "output" / "merged_filtered.txt"
-MIN_FILTERED_NODES = 100  # 过滤订阅过少时回退到未过滤版本，避免订阅突然变空
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -28,17 +27,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _subscription(self, path):
+        """过滤订阅（只含活节点）优先；文件缺失/为空才回退全量。"""
         target = MERGED
         if path == "/subscription/filtered":
             target = MERGED_FILTERED
-        elif path == "/subscription" and MERGED_FILTERED.exists():
-            try:
-                decoded = base64.b64decode(MERGED_FILTERED.read_bytes()).decode("utf-8")
-                if sum(1 for ln in decoded.splitlines() if ln.strip()) >= MIN_FILTERED_NODES:
-                    target = MERGED_FILTERED
-            except Exception:
-                pass
-        if not target.exists():
+        elif path == "/subscription" and MERGED_FILTERED.exists() and MERGED_FILTERED.stat().st_size > 0:
+            target = MERGED_FILTERED
+        if not target.exists() or target.stat().st_size == 0:
             return None
         return target.read_bytes()
 
