@@ -112,3 +112,9 @@ v2rayN 配置备份：`/home/john/opt/v2rayN-linux-64/guiConfigs/guiNDB.db.bak-a
 
 订阅分组 `00AGG_local_aggregated` 指向 `/subscription`，执行「更新订阅」即可拉到最新
 活节点列表（全部带真实国家中文名 + 延迟 + 稳定性标记）；按「别名」列排序即国家聚合。
+
+**核心类型设置（重要）**：v2rayN → 设置 → 核心类型设置，把 vless / vmess / trojan /
+shadowsocks / hysteria2 都设为 **sing_box**（与聚合器检测引擎一致）。
+默认的 Xray 核心无法运行两类节点，测速/延迟会显示「运行 Core 失败」：
+- `vless ws+reality` 组合（REALITY 不支持 ws 传输，Xray 直接拒绝；sing-box 实测可用）；
+- hysteria(v1)（Xray 没有该协议）。
