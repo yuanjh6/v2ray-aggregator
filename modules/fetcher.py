@@ -224,6 +224,9 @@ def fetch_one(src, settings, opener):
                             res.attempts = total_attempts
                             return res
                         msg = "HTTP 304 but cached body unusable"
+                        # 缓存正文已不可用，重试同一地址不会改善，直接换候选
+                        _record_failure(res, f"{url}: {msg}", total_attempts)
+                        break
                     else:
                         msg = f"HTTP {code}"
                     if code not in (408, 429) and 400 <= code < 500:

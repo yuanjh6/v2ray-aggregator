@@ -178,7 +178,7 @@ def rekey_fingerprints(conn, parse_uri):
             1 if st.get("available") == 1 else 0,
             st.get("last_ok_ts") or 0,
             st.get("last_check_ts") or 0,
-            st.get("fail_count") or 0,
+            -(st.get("fail_count") or 0),
         )
 
     node_rows, status_rows = [], []

@@ -237,6 +237,10 @@ def _ttl_for(c, cfg):
         if (c.get("note") or "").startswith("tcp_failed"):
             return cfg["tcp_fail_ttl"]
         return cfg["deep_fail_ttl"]
+    note = c.get("note") or ""
+    # 环境异常（sing-box 启动失败/worker 崩溃）按深检失败节奏复测，避免 24h 长缓存
+    if note.startswith(("start_err", "worker", "start_err:", "worker:")):
+        return cfg["deep_fail_ttl"]
     return cfg["unsupported_ttl"]
 
 
@@ -298,6 +302,8 @@ def detect_one(node, cache, now, cfg):
         cf_loc = (probe.get("cf_loc") or "").strip().upper()
         result["observed_cc"] = cf_loc if len(cf_loc) == 2 and cf_loc.isalpha() else ""
         result["note"] = "ip_conflict"
+        # 清空可能残留的旧 exit_ip，避免 filtered JOIN 到已失效的 exit_geo
+        result["exit_ip"] = ""
         return result
     result["exit_ip"] = probe["exit_ip"]
     result["geo"] = _collect_geo(probe["exit_ip"], probe.get("cf_loc", ""))
