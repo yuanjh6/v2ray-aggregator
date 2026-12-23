@@ -61,6 +61,12 @@ def _norm_transport(v):
     return "tcp" if t in ("", "raw", "tcp", "none") else t
 
 
+def _norm_bool(v):
+    """true / 1 / yes 与 false / 0 / 空 归一，避免同义写法拆成多个指纹。"""
+    s = str(v or "").strip().lower()
+    return "1" if s in ("1", "true", "yes", "on") else "0"
+
+
 def _identity(protocol, server, port, credential=None, **extra):
     ident = {"protocol": protocol, "server": server, "port": port, "credential": credential or ""}
     for k in sorted(extra):
@@ -94,6 +100,13 @@ def parse_uri(uri, source):
                 aid = 0
             tls = str(obj.get("tls", "") or "").strip().lower()
             tls = "tls" if tls in ("tls", "true", "1") else ""
+            vmess_extra = {}
+            if str(obj.get("alpn", "") or "").strip().lower():
+                vmess_extra["alpn"] = str(obj.get("alpn") or "").strip().lower()
+            # fp 是客户端 uTLS 伪装参数，不影响指向哪个节点；与 VLESS/Trojan 一致不进指纹
+            if any(_norm_bool(obj.get(k)) == "1"
+                   for k in ("allowInsecure", "skip-cert-verify")):
+                vmess_extra["allow_insecure"] = "1"
             fp, ident = _identity(
                 "vmess", str(obj.get("add", "")).lower(), _port(obj.get("port")),
                 str(obj.get("id", "")),
@@ -101,6 +114,7 @@ def parse_uri(uri, source):
                 transport=_norm_transport(obj.get("net", "tcp")), host=obj.get("host", ""),
                 path=obj.get("path", ""), tls=tls,
                 sni=obj.get("sni", ""), header_type=obj.get("type", ""),
+                **vmess_extra,
             )
 
         elif scheme == "ss":
@@ -161,13 +175,21 @@ def parse_uri(uri, source):
             # pbk/sid 决定 reality 服务器密钥，同端点不同 pbk = 不同节点，必须进指纹；
             # fp（uTLS 浏览器伪装）是纯客户端参数，不影响指向哪个节点，不进指纹
             extra = {"pbk": q.get("pbk", ""), "sid": q.get("sid", "")} if security == "reality" else {}
+            tls_extra = {}
+            if scheme == "vless":
+                # VLESS 标准的 encryption=none 与缺省等价，统一成 none 避免重复指纹
+                tls_extra["encryption"] = ((q.get("encryption") or "").strip().lower() or "none")
+            # allowInsecure 改变 TLS 校验行为，false/缺省等价，true 必须区分
+            if any(_norm_bool(q.get(k)) == "1"
+                   for k in ("allowInsecure", "insecure", "allow_insecure")):
+                tls_extra["allow_insecure"] = "1"
             fp, ident = _identity(
                 scheme, host, _port(port), cred,
                 transport=transport, security=security,
                 sni=q.get("sni", ""), host=q.get("host", ""),
                 path=q.get("path", ""), serviceName=q.get("serviceName", ""),
-                flow=q.get("flow", ""), alpn=q.get("alpn", ""),
-                header_type=q.get("headerType", ""), **extra,
+                flow=q.get("flow", ""), alpn=(q.get("alpn") or "").strip().lower(),
+                header_type=q.get("headerType", ""), **extra, **tls_extra,
             )
 
         if not ident["server"] or ident["port"] is None:

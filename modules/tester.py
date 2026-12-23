@@ -6,7 +6,8 @@
   深检失败      deep_fail_ttl   4 小时    代理能启动但无外网/握手失败（可能是临时波动）
   不可转换      unsupported_ttl 24 小时   协议/参数暂不支持，引擎升级后自动补测
   出口国家      geo_ttl         7 天      exit_geo 按 exit_ip 键控，跨节点共享
-连续失败 fail_limit(3) 次的节点视为稳定死节点，按 24 小时节奏复测；成功即清零。
+TCP 失败按 tcp_fail_ttl 复测；深检失败始终按 deep_fail_ttl 复测（fail_limit 不再把隧道
+失败升级成 24 小时，避免临时故障被长缓存）。成功即清零 fail_count。
 
 出口 IP 判定：隧道内先查 Cloudflare trace（ip+loc），再用 ipify 复核 IP；
 两者一致才锁定出口 IP。国家投票 = CF loc（隧道内看到）+ 本地直查的
@@ -19,6 +20,7 @@ import sqlite3
 import threading
 import time
 import urllib.request
+from contextlib import closing
 
 from . import db, singbox_runner as runner
 
@@ -89,8 +91,10 @@ def probe_exit(port, timeout=7):
 # ---------------------------------------------------------------- geo（按 exit_ip 共享）
 
 _geo_lock = threading.Lock()
-_geo_mem = {}          # exit_ip -> dict(votes, city, ts)，进程内去重，避免同出口重复查询
+_geo_mem = {}          # exit_ip -> dict(votes, city, ts), 进程内去重（内存 TTL 取短值）
 _last_ipapi_ts = 0.0
+GEO_MEM_TTL = 600
+_geo_cfg = {"geo_ttl": DETECT_DEFAULTS["geo_ttl"]}
 
 
 def _direct_get(url, timeout=6):
@@ -131,17 +135,17 @@ def _local_geo_votes(ip):
     return votes, city
 
 
-def _collect_geo(exit_ip, cf_loc):
-    """返回 dict(exit_ip, country, city, confidence, votes)。"""
-    with _geo_lock:
-        hit = _geo_mem.get(exit_ip)
-    if hit and time.time() - hit["ts"] < 600:
-        votes, city = hit["votes"], hit["city"]
-    else:
-        lv, city = _local_geo_votes(exit_ip)
-        votes = ([("cloudflare", cf_loc)] if cf_loc else []) + lv
-        with _geo_lock:
-            _geo_mem[exit_ip] = {"votes": votes, "city": city, "ts": time.time()}
+def _votes_from_db(raw):
+    try:
+        data = json.loads(raw or "[]")
+        if isinstance(data, list):
+            return [(str(k), str(v)) for k, v in data if v]
+    except (TypeError, ValueError):
+        pass
+    return []
+
+
+def _geo_from_votes(exit_ip, votes, city):
     ccs = [c for _, c in votes if c]
     if not ccs:
         country, conf = "", "low"
@@ -158,6 +162,49 @@ def _collect_geo(exit_ip, cf_loc):
             "confidence": conf, "votes": votes}
 
 
+def _geo_db_hit(exit_ip, now=None):
+    """DB 里的 geo 结果若在 geo_ttl 内则复用（跨进程/跨天有效）。"""
+    now = time.time() if now is None else now
+    ttl = int(_geo_cfg.get("geo_ttl", DETECT_DEFAULTS["geo_ttl"]))
+    try:
+        with closing(db.connect()) as conn:
+            row = conn.execute(
+                "SELECT country, city, confidence, raw_responses, checked_ts "
+                "FROM exit_geo WHERE exit_ip=?", (exit_ip,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    ts = row["checked_ts"] or 0
+    if ttl > 0 and now - ts > ttl:
+        return None
+    votes = _votes_from_db(row["raw_responses"])
+    return _geo_from_votes(exit_ip, votes, row["city"] or "")
+
+
+def _collect_geo(exit_ip, cf_loc):
+    """返回 dict(exit_ip, country, city, confidence, votes)。
+
+    三级复用：进程内 10 分钟去重 → DB exit_geo（geo_ttl，默认 7 天，跨天共享）→
+    实际查询本地三库 + CF loc 投票，命中后写回内存与 DB（由 save_results 落库）。
+    """
+    now = time.time()
+    with _geo_lock:
+        hit = _geo_mem.get(exit_ip)
+    if hit and now - hit["ts"] < GEO_MEM_TTL:
+        return {**_geo_from_votes(exit_ip, hit["votes"], hit["city"]), "cached": True}
+    db_hit = _geo_db_hit(exit_ip, now)
+    if db_hit:
+        with _geo_lock:
+            _geo_mem[exit_ip] = {"votes": db_hit["votes"], "city": db_hit["city"], "ts": now}
+        return {**db_hit, "cached": True}
+    lv, city = _local_geo_votes(exit_ip)
+    votes = ([("cloudflare", cf_loc)] if cf_loc else []) + lv
+    with _geo_lock:
+        _geo_mem[exit_ip] = {"votes": votes, "city": city, "ts": now}
+    return {**_geo_from_votes(exit_ip, votes, city), "cached": False}
+
+
 # ---------------------------------------------------------------- 检测主流程
 
 def _tcp_ok(host, port, timeout=1.5):
@@ -169,8 +216,7 @@ def _tcp_ok(host, port, timeout=1.5):
 
 
 def load_cache():
-    with sqlite3.connect(str(db.DEFAULT_DB)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.connect()) as conn:
         cache = {}
         for r in conn.execute(
                 "SELECT fingerprint, available, latency_ms, fail_count, last_check_ts, exit_ip, note FROM node_status"):
@@ -183,11 +229,12 @@ def load_cache():
 
 
 def _ttl_for(c, cfg):
+    """按结果类型决定复测周期：只有 TCP 不通走 tcp_fail_ttl，隧道失败始终走 deep_fail_ttl。"""
     avail = c.get("available")
     if avail == 1:
         return cfg["alive_ttl"]
     if avail == 0:
-        if (c.get("note") or "").startswith("tcp_failed") or (c.get("fail") or 0) >= cfg["fail_limit"]:
+        if (c.get("note") or "").startswith("tcp_failed"):
             return cfg["tcp_fail_ttl"]
         return cfg["deep_fail_ttl"]
     return cfg["unsupported_ttl"]
@@ -220,7 +267,7 @@ def detect_one(node, cache, now, cfg):
 
     outbound, err = runner.to_outbound(node["uri"])
     if outbound is None:
-        # 不可检测：保留原状（不判死、不清缓存），note 记录原因
+        # 不可检测：available 置空（不判死，池清理不会删），note 记录原因
         result["note"] = err or "unsupported"
         return result
 
@@ -260,7 +307,7 @@ def detect_one(node, cache, now, cfg):
 def save_results(results, now):
     if not results:
         return
-    with sqlite3.connect(str(db.DEFAULT_DB), timeout=30) as conn:
+    with closing(db.connect()) as conn:
         conn.executemany(
             """INSERT INTO node_status
                (fingerprint, available, latency_ms, fail_count, last_check_ts, last_ok_ts,
@@ -280,10 +327,13 @@ def save_results(results, now):
               1 if r.get("available") == 1 else 0,
               r.get("observed_cc") or "") for r in results],
         )
+        # 仅回写本次真实查询出的 geo；DB/内存命中不刷新 checked_ts（否则 TTL 被无限延长），
+        # 零投票的结果也不落库，留待下次重查。
         geo_rows = [
             (g["exit_ip"], g.get("country", ""), g.get("city", ""),
              g.get("confidence", ""), json.dumps(g.get("votes", []), ensure_ascii=False), now)
-            for g in (r.get("geo") for r in results) if g and g.get("exit_ip")
+            for g in (r.get("geo") for r in results)
+            if g and g.get("exit_ip") and not g.get("cached") and g.get("votes")
         ]
         if geo_rows:
             conn.executemany(
@@ -312,9 +362,9 @@ def _clean_workdir():
 def run_detect(limit=None, workers=32, full=False, resume=False, log=print,
                tcp_workers=128, tcp_timeout=1.5, cfg=None):
     cfg = {**DETECT_DEFAULTS, **(cfg or {})}
+    _geo_cfg["geo_ttl"] = cfg["geo_ttl"]
     _clean_workdir()
-    with sqlite3.connect(str(db.DEFAULT_DB)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.connect()) as conn:
         nodes = [dict(r) for r in conn.execute(
             "SELECT fingerprint, protocol, server, port, uri, name FROM nodes ORDER BY fingerprint")]
     if limit:
